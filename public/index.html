@@ -1,0 +1,1090 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<title>콩나물무침 3D 한강 라운지</title>
+<script src="/socket.io/socket.io.js"></script>
+<link href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css" rel="stylesheet">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.169.0/examples/jsm/"
+  }
+}
+</script>
+<style>
+  :root {
+    --glass-bg: rgba(15, 23, 42, 0.72);
+    --glass-dark: rgba(10, 15, 28, 0.88);
+    --glass-border: rgba(255, 255, 255, 0.16);
+    --accent-amber: #f59e0b;
+    --accent-sky: #38bdf8;
+    --accent-emerald: #10b981;
+    --accent-rose: #f43f5e;
+    --text-main: #f8fafc;
+    --text-sub: #cbd5e1;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-touch-callout: none;
+    -webkit-user-select: none;
+    user-select: none;
+  }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    overflow: hidden;
+    background: #0f172a;
+    color: var(--text-main);
+    font-family: 'Pretendard', -apple-system, BlinkMacSystemFont, sans-serif;
+    touch-action: none;
+  }
+
+  /* 3D 캔버스 풀스크린 배경 */
+  #canvasWrap {
+    position: fixed;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    z-index: 1;
+  }
+  #threeCanvas {
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;
+  }
+
+  /* 3D 아바타 머리 위 이름표·말풍선·리액션 오버레이 레이어 */
+  #labelLayer {
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 5;
+    overflow: hidden;
+  }
+
+  .player-tag {
+    position: absolute;
+    transform: translate(-50%, -100%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 3px;
+    white-space: nowrap;
+    will-change: transform;
+  }
+  .player-chat-bubble {
+    background: rgba(255, 255, 255, 0.95);
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 4px 10px;
+    border-radius: 12px;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
+    max-width: 220px;
+    white-space: normal;
+    word-break: break-word;
+    text-align: center;
+    line-height: 1.35;
+  }
+  .player-nameplate {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: rgba(15, 23, 42, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    backdrop-filter: blur(4px);
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 700;
+    color: #fff;
+    text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+  }
+  .player-nameplate.is-me {
+    border-color: rgba(251, 191, 36, 0.85);
+    color: #fef08a;
+  }
+  .player-nameplate.is-perf {
+    background: rgba(159, 18, 57, 0.88);
+    border-color: #fda4af;
+    box-shadow: 0 0 14px rgba(244, 63, 94, 0.65);
+  }
+  .player-badge-mic {
+    font-size: 11px;
+    padding: 1px 5px;
+    border-radius: 6px;
+    background: rgba(16, 185, 129, 0.25);
+    color: #6ee7b7;
+  }
+  .player-badge-mic.perf {
+    background: rgba(251, 191, 36, 0.28);
+    color: #fef08a;
+  }
+
+  .floating-reaction {
+    position: absolute;
+    transform: translate(-50%, -50%);
+    font-size: 26px;
+    pointer-events: none;
+    filter: drop-shadow(0 2px 6px rgba(0, 0, 0, 0.45));
+    animation: floatReact 1.5s ease-out forwards;
+  }
+  @keyframes floatReact {
+    0% { opacity: 0; transform: translate(-50%, 0) scale(0.6); }
+    18% { opacity: 1; transform: translate(-50%, -22px) scale(1.15); }
+    100% { opacity: 0; transform: translate(-50%, -95px) scale(0.95); }
+  }
+
+  /* 상단 HUD */
+  .top-hud {
+    position: fixed;
+    top: max(10px, env(safe-area-inset-top, 10px));
+    left: 12px;
+    right: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+    z-index: 20;
+    pointer-events: none;
+  }
+  .hud-group {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    pointer-events: auto;
+  }
+  .glass-pill {
+    background: var(--glass-bg);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    padding: 6px 12px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-main);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
+  }
+  .glass-btn {
+    background: var(--glass-bg);
+    backdrop-filter: blur(10px);
+    -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--glass-border);
+    border-radius: 999px;
+    padding: 7px 12px;
+    color: var(--text-main);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    transition: transform 0.1s ease, background 0.15s ease, border-color 0.15s ease;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.24);
+  }
+  .glass-btn:hover { background: rgba(30, 41, 59, 0.88); }
+  .glass-btn:active { transform: scale(0.95); }
+  .glass-btn.active {
+    background: rgba(245, 158, 11, 0.28);
+    border-color: var(--accent-amber);
+    color: #fef08a;
+  }
+
+  /* 무대 안내 배너 (상단 중앙) */
+  .stage-banner {
+    pointer-events: auto;
+    background: rgba(15, 23, 42, 0.72);
+    backdrop-filter: blur(10px);
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    border-radius: 14px;
+    padding: 6px 14px;
+    text-align: center;
+    cursor: pointer;
+    max-width: 380px;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+    transition: border-color 0.15s ease;
+  }
+  .stage-banner:hover { border-color: #fef08a; }
+  .stage-banner-title {
+    font-size: 13px;
+    font-weight: 800;
+    color: #fef08a;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .stage-banner-sub {
+    font-size: 11px;
+    color: #e2e8f0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    margin-top: 2px;
+  }
+
+  /* 토스트 알림 */
+  #toastContainer {
+    position: fixed;
+    top: 76px;
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 40;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    pointer-events: none;
+    width: min(420px, 90vw);
+  }
+  .toast-item {
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(56, 189, 248, 0.55);
+    color: #f0f9ff;
+    padding: 8px 14px;
+    border-radius: 10px;
+    font-size: 12.5px;
+    font-weight: 600;
+    text-align: center;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
+    animation: toastIn 0.2s ease-out;
+  }
+  @keyframes toastIn {
+    from { opacity: 0; transform: translateY(-8px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* 채팅 패널 (좌측 하단) */
+  .chat-panel {
+    position: fixed;
+    left: 12px;
+    bottom: max(84px, calc(env(safe-area-inset-bottom, 10px) + 74px));
+    width: min(320px, 78vw);
+    z-index: 20;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    pointer-events: none;
+  }
+  .chat-log {
+    max-height: 165px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 6px;
+    background: rgba(15, 23, 42, 0.55);
+    backdrop-filter: blur(6px);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    pointer-events: auto;
+    touch-action: pan-y;
+    transition: opacity 0.4s ease;
+  }
+  .chat-log.faded {
+    opacity: 0.25;
+  }
+  .chat-log:hover, .chat-log.focused {
+    opacity: 1 !important;
+  }
+  .chat-line {
+    font-size: 12px;
+    line-height: 1.4;
+    color: #f1f5f9;
+    word-break: break-word;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .chat-line .author {
+    color: #fcd34d;
+    font-weight: 700;
+    margin-right: 5px;
+  }
+  .chat-line.system {
+    color: #7dd3fc;
+  }
+  .chat-input-row {
+    display: flex;
+    gap: 5px;
+    pointer-events: auto;
+  }
+  .chat-input-row input {
+    flex: 1;
+    min-width: 0;
+    background: rgba(15, 23, 42, 0.82);
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 999px;
+    padding: 8px 13px;
+    color: #fff;
+    font-size: 12.5px;
+    outline: none;
+  }
+  .chat-input-row input:focus {
+    border-color: var(--accent-sky);
+    background: rgba(15, 23, 42, 0.94);
+  }
+  .chat-input-row button {
+    border-radius: 999px;
+    padding: 0 14px;
+    border: 1px solid rgba(56, 189, 248, 0.6);
+    background: rgba(14, 116, 144, 0.85);
+    color: #fff;
+    font-weight: 700;
+    font-size: 12px;
+    cursor: pointer;
+  }
+
+  /* 하단 중앙 컨트롤 독 (MIC ON/OFF + 연주모드 + 리액션 + 앉기) */
+  .bottom-dock {
+    position: fixed;
+    left: 50%;
+    bottom: max(14px, env(safe-area-inset-bottom, 14px));
+    transform: translateX(-50%);
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    background: var(--glass-dark);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+    padding: 7px 12px;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    max-width: 96vw;
+    overflow-x: auto;
+  }
+
+  .dock-divider {
+    width: 1px;
+    height: 26px;
+    background: rgba(255, 255, 255, 0.16);
+    flex-shrink: 0;
+  }
+
+  /* 핵심 오디오 버튼 2개: MIC ON/OFF & 연주모드 */
+  .btn-mic-main {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 9px 15px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(148, 163, 184, 0.45);
+    background: rgba(30, 41, 59, 0.9);
+    color: #e2e8f0;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .btn-mic-main.on {
+    background: linear-gradient(135deg, #059669, #047857);
+    border-color: #6ee7b7;
+    color: #ecfdf5;
+    box-shadow: 0 0 18px rgba(16, 185, 129, 0.45);
+  }
+  .mic-meter-wrap {
+    width: 28px;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.4);
+    overflow: hidden;
+  }
+  .mic-meter-fill {
+    width: 0%;
+    height: 100%;
+    background: #fef08a;
+    border-radius: 999px;
+    transition: width 0.06s linear;
+  }
+
+  .btn-perf-mode {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 9px 15px;
+    border-radius: 999px;
+    border: 1.5px solid rgba(251, 191, 36, 0.45);
+    background: rgba(30, 41, 59, 0.9);
+    color: #fde68a;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 800;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: all 0.15s ease;
+  }
+  .btn-perf-mode.on {
+    background: linear-gradient(135deg, #e11d48, #b45309);
+    border-color: #fef08a;
+    color: #fff;
+    box-shadow: 0 0 20px rgba(244, 63, 94, 0.55);
+  }
+
+  .btn-dock-sm {
+    background: rgba(30, 41, 59, 0.78);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    color: #f8fafc;
+    border-radius: 999px;
+    padding: 8px 11px;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .btn-dock-sm:hover { background: rgba(51, 65, 85, 0.95); }
+  .btn-dock-sm.active {
+    background: rgba(56, 189, 248, 0.25);
+    border-color: #38bdf8;
+    color: #e0f2fe;
+  }
+
+  .react-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+  }
+  .btn-react {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    background: rgba(30, 41, 59, 0.8);
+    font-size: 16px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: transform 0.1s ease, background 0.15s ease;
+  }
+  .btn-react:hover { background: rgba(71, 85, 105, 0.95); transform: translateY(-2px); }
+  .btn-react:active { transform: scale(0.9); }
+
+  /* 조작 가이드 힌트 (PC 전용 우측 하단) */
+  .pc-hint {
+    position: fixed;
+    right: 14px;
+    bottom: 80px;
+    z-index: 15;
+    background: rgba(15, 23, 42, 0.62);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+    padding: 7px 10px;
+    font-size: 11px;
+    color: #cbd5e1;
+    line-height: 1.55;
+    pointer-events: none;
+  }
+
+  /* 모바일 가상 조이스틱 */
+  .mobile-joystick-wrap {
+    display: none;
+    position: fixed;
+    left: max(16px, env(safe-area-inset-left, 16px));
+    bottom: max(92px, calc(env(safe-area-inset-bottom, 12px) + 80px));
+    width: 112px;
+    height: 112px;
+    z-index: 22;
+    touch-action: none;
+  }
+  .joy-base {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    background: radial-gradient(circle, rgba(15, 23, 42, 0.25) 0%, rgba(15, 23, 42, 0.58) 100%);
+    border: 2px solid rgba(255, 255, 255, 0.28);
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .joy-stick {
+    width: 44px;
+    height: 44px;
+    border-radius: 50%;
+    background: radial-gradient(circle at 35% 35%, rgba(254, 240, 138, 0.9), rgba(245, 158, 11, 0.8));
+    border: 2px solid #fff;
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+    position: absolute;
+    pointer-events: none;
+  }
+
+  body.is-touch .mobile-joystick-wrap { display: block; }
+  body.is-touch .pc-hint { display: none; }
+  body.is-touch .chat-panel {
+    left: auto;
+    right: 12px;
+    width: min(240px, 56vw);
+  }
+
+  @media (max-width: 780px) {
+    .stage-banner { display: none; }
+    .bottom-dock {
+      padding: 6px 8px;
+      gap: 6px;
+    }
+    .btn-mic-main, .btn-perf-mode {
+      padding: 8px 11px;
+      font-size: 12px;
+    }
+    .react-group .btn-react:nth-child(n+4) { display: none; }
+  }
+
+  /* ================= [모달 공통] ================= */
+  .modal-overlay {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 10, 22, 0.78);
+    backdrop-filter: blur(6px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 60;
+    padding: 14px;
+  }
+  .modal-card {
+    width: 100%;
+    max-width: 420px;
+    max-height: 90dvh;
+    overflow-y: auto;
+    background: #0f172a;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 18px;
+    padding: 20px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+  }
+  .modal-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 14px;
+    padding-bottom: 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+  }
+  .modal-title {
+    margin: 0;
+    font-size: 17px;
+    font-weight: 800;
+    color: #fef08a;
+  }
+  .btn-close {
+    background: rgba(51, 65, 85, 0.7);
+    border: 1px solid rgba(255, 255, 255, 0.15);
+    color: #e2e8f0;
+    border-radius: 8px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  /* 폼 입력 */
+  .field-label {
+    display: block;
+    font-size: 12px;
+    font-weight: 700;
+    color: #94a3b8;
+    margin: 10px 0 5px;
+  }
+  .form-input, .form-select {
+    width: 100%;
+    background: #1e293b;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 10px;
+    padding: 10px 12px;
+    color: #f8fafc;
+    font-family: inherit;
+    font-size: 13.5px;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+  .form-input:focus, .form-select:focus {
+    border-color: var(--accent-sky);
+  }
+  .btn-primary {
+    width: 100%;
+    margin-top: 12px;
+    padding: 11px;
+    border-radius: 10px;
+    border: none;
+    background: linear-gradient(135deg, #f59e0b, #ea580c);
+    color: #fff;
+    font-family: inherit;
+    font-size: 14px;
+    font-weight: 800;
+    cursor: pointer;
+  }
+  .btn-primary:active { transform: scale(0.98); }
+  .btn-secondary {
+    width: 100%;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    background: #1e293b;
+    color: #e2e8f0;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .btn-danger {
+    width: 100%;
+    padding: 10px;
+    border-radius: 10px;
+    border: 1px solid rgba(244, 63, 94, 0.5);
+    background: rgba(159, 18, 57, 0.35);
+    color: #fda4af;
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+
+  /* 로그인 탭 */
+  .auth-tabs {
+    display: flex;
+    gap: 6px;
+    margin-bottom: 14px;
+  }
+  .auth-tabs button {
+    flex: 1;
+    padding: 8px;
+    border-radius: 9px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: #1e293b;
+    color: #94a3b8;
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 700;
+    cursor: pointer;
+  }
+  .auth-tabs button.active {
+    background: rgba(245, 158, 11, 0.22);
+    border-color: var(--accent-amber);
+    color: #fef08a;
+  }
+  .auth-msg {
+    min-height: 18px;
+    margin-top: 10px;
+    font-size: 12.5px;
+    color: #fb7185;
+    text-align: center;
+    font-weight: 600;
+  }
+  .auth-msg.success { color: #34d399; }
+
+  /* 아바타 컬러 피커 그리드 */
+  .color-grid {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 10px;
+    margin-top: 6px;
+  }
+  .color-item {
+    background: #1e293b;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 10px;
+    padding: 8px 10px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .color-item input[type="color"] {
+    width: 34px;
+    height: 26px;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  /* 접속자 목록 리스트 */
+  .user-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 360px;
+    overflow-y: auto;
+  }
+  .user-row {
+    background: #1e293b;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    padding: 10px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .user-row-info {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+  }
+  .user-row-name {
+    font-size: 13.5px;
+    font-weight: 700;
+    color: #f8fafc;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .user-row-sub {
+    font-size: 11.5px;
+    color: #94a3b8;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .btn-focus-sm {
+    background: rgba(56, 189, 248, 0.2);
+    border: 1px solid rgba(56, 189, 248, 0.6);
+    color: #e0f2fe;
+    border-radius: 8px;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    font-weight: 700;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+
+  .setting-box {
+    background: #1e293b;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    padding: 12px;
+    margin-bottom: 10px;
+  }
+  .setting-check-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 12.5px;
+    line-height: 1.45;
+    color: #e2e8f0;
+    cursor: pointer;
+  }
+  .setting-check-row input {
+    margin-top: 3px;
+    width: 16px;
+    height: 16px;
+  }
+  .range-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 6px;
+  }
+  .range-row input[type="range"] { flex: 1; }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+
+<!-- 3D 캔버스 & 오버레이 -->
+<div id="canvasWrap">
+  <canvas id="threeCanvas"></canvas>
+</div>
+<div id="labelLayer"></div>
+<div id="remoteAudioContainer" style="display:none;"></div>
+<div id="toastContainer"></div>
+
+<!-- 상단 HUD -->
+<div class="top-hud">
+  <div class="hud-group">
+    <div class="glass-pill">
+      <span>🎸 콩나물무침</span>
+      <span id="hudNickname" style="color:#fef08a;">게스트</span>
+      <span id="hudInstrumentBadge" style="color:#7dd3fc; font-size:12px;">통기타</span>
+    </div>
+    <button id="btnOnlineList" class="glass-btn" title="접속자 목록 및 연주자 포커스">
+      🟢 <span id="hudOnlineCount">1</span>명
+    </button>
+  </div>
+
+  <div id="stageBanner" class="stage-banner" title="클릭해서 버스킹 전광판 문구 수정">
+    <div class="stage-banner-title" id="stageBannerTitle">🎸 콩나물무침 한강 오픈마이크</div>
+    <div class="stage-banner-sub" id="stageBannerSub">누구나 무대에 올라 연주하거나 돗자리에서 감상해보세요!</div>
+  </div>
+
+  <div class="hud-group">
+    <button id="btnCameraMode" class="glass-btn" title="시점 전환 (단축키 V)">🎥 3인칭</button>
+    <button id="btnFocusStage" class="glass-btn" title="무대/연주자 감상 시점">🎤 무대보기</button>
+    <button id="btnSkyToggle" class="glass-btn" title="한강 시간대 전환">☀️ 낮</button>
+    <button id="btnProfile" class="glass-btn" title="악기·아바타 꾸미기">🎨 내 정보</button>
+    <button id="btnSettings" class="glass-btn" title="오디오·설정 (ESC)">⚙️ 설정</button>
+  </div>
+</div>
+
+<!-- 좌측 하단 채팅 로그 & 입력 -->
+<div class="chat-panel">
+  <div id="chatLog" class="chat-log"></div>
+  <div class="chat-input-row">
+    <input type="text" id="chatInput" placeholder="메시지 입력 (Enter / /)" maxlength="60" autocomplete="off">
+    <button id="btnSendChat">전송</button>
+  </div>
+</div>
+
+<!-- 모바일 가상 조이스틱 -->
+<div id="mobileJoystickWrap" class="mobile-joystick-wrap">
+  <div id="joyBase" class="joy-base">
+    <div id="joyStick" class="joy-stick"></div>
+  </div>
+</div>
+
+<!-- PC 단축키 안내 -->
+<div class="pc-hint">
+  <b>이동:</b> WASD / 방향키 · <b>시점회전:</b> 우클릭 드래그<br>
+  <b>앉기:</b> F · <b>시점전환:</b> V · <b>박수:</b> SPACE · <b>설정:</b> ESC
+</div>
+
+<!-- 하단 중앙 메인 컨트롤 독 -->
+<div class="bottom-dock">
+  <button id="btnMicToggle" class="btn-mic-main" title="마이크 켜기/끄기 (대화 기본)">
+    <span id="micIcon">🎙️</span>
+    <span id="micLabel">MIC OFF</span>
+    <span class="mic-meter-wrap"><span id="micMeterFill" class="mic-meter-fill"></span></span>
+  </button>
+
+  <button id="btnPerfMode" class="btn-perf-mode" title="연주모드 ON: 잡음·에코 제거 OFF + 초고음질 스테레오 원음 전송">
+    <span>🎸</span>
+    <span id="perfLabel">연주모드 OFF</span>
+  </button>
+
+  <div class="dock-divider"></div>
+
+  <button id="btnSitToggle" class="btn-dock-sm" title="돗자리/잔디에 앉기 (F)">🪑 앉기</button>
+
+  <div class="react-group">
+    <button class="btn-react" data-react="clap" title="박수 (SPACE)">👏</button>
+    <button class="btn-react" data-react="heart" title="하트">❤️</button>
+    <button class="btn-react" data-react="note" title="음표">🎵</button>
+    <button class="btn-react" data-react="fire" title="최고!">🔥</button>
+    <button class="btn-react" data-react="encore" title="앵콜!">🎤</button>
+  </div>
+</div>
+
+<!-- ================= [인증 모달 (로그인 / 회원가입 / 계정 찾기)] ================= -->
+<div id="authModal" class="modal-overlay">
+  <div class="modal-card">
+    <div style="text-align:center; margin-bottom:14px;">
+      <div style="font-size:24px; margin-bottom:4px;">🎸🌊</div>
+      <h2 style="margin:0; font-size:20px; color:#fef08a;">콩나물무침 한강 라운지</h2>
+      <p style="margin:4px 0 0; font-size:12px; color:#94a3b8;">기타류 연주자와 청취자 모두가 함께하는 3D 온라인 모임</p>
+    </div>
+
+    <div class="auth-tabs">
+      <button id="tabLogin" class="active">로그인</button>
+      <button id="tabRegister">회원가입</button>
+      <button id="tabRecovery">계정 찾기</button>
+    </div>
+
+    <!-- 로그인 -->
+    <div id="loginSection">
+      <label class="field-label">아이디</label>
+      <input type="text" id="loginUsername" class="form-input" placeholder="아이디 입력" maxlength="20">
+      <label class="field-label">비밀번호</label>
+      <input type="password" id="loginPassword" class="form-input" placeholder="비밀번호 입력" maxlength="25">
+      <button id="btnLoginSubmit" class="btn-primary">한강 라운지 입장</button>
+    </div>
+
+    <!-- 회원가입 -->
+    <div id="registerSection" class="hidden">
+      <label class="field-label">아이디 (3~20자)</label>
+      <input type="text" id="regUsername" class="form-input" placeholder="사용할 아이디" maxlength="20">
+      <label class="field-label">비밀번호 (4자 이상)</label>
+      <input type="password" id="regPassword" class="form-input" placeholder="비밀번호" maxlength="25">
+      <label class="field-label">닉네임 (최대 12자)</label>
+      <input type="text" id="regNickname" class="form-input" placeholder="라운지에서 불릴 이름" maxlength="12">
+      <label class="field-label">내 포지션 (언제든 변경 가능)</label>
+      <select id="regInstrument" class="form-select">
+        <option value="acoustic">🎸 통기타 (어쿠스틱)</option>
+        <option value="electric">⚡ 일렉기타</option>
+        <option value="bass">🎸 베이스 기타</option>
+        <option value="classical">🎻 클래식 기타</option>
+        <option value="ukulele">🏝️ 우쿨렐레 / 소형 현악</option>
+        <option value="listener">🎧 청취자 (감상 & 응원)</option>
+      </select>
+      <label class="field-label">분실 대비 보안 질문</label>
+      <select id="regSecQuestion" class="form-select">
+        <option value="내가 가장 좋아하는 곡이나 아티스트는?">내가 가장 좋아하는 곡이나 아티스트는?</option>
+        <option value="내가 졸업한 초등학교 이름은?">내가 졸업한 초등학교 이름은?</option>
+        <option value="내가 가장 좋아하는 음식은?">내가 가장 좋아하는 음식은?</option>
+        <option value="나만의 비밀 암호 단어는?">나만의 비밀 암호 단어는?</option>
+      </select>
+      <input type="text" id="regSecAnswer" class="form-input" style="margin-top:6px;" placeholder="보안 질문 답변 입력" maxlength="30">
+      <button id="btnRegSubmit" class="btn-primary" style="background:linear-gradient(135deg,#10b981,#059669);">가입 완료</button>
+    </div>
+
+    <!-- 계정 찾기 -->
+    <div id="recoverySection" class="hidden">
+      <div class="auth-tabs" style="margin-bottom:10px;">
+        <button id="subTabFindId" class="active">아이디 찾기</button>
+        <button id="subTabResetPw">비밀번호 재설정</button>
+      </div>
+      <div id="findIdBox">
+        <label class="field-label">닉네임</label>
+        <input type="text" id="findIdNick" class="form-input" placeholder="가입 시 닉네임" maxlength="12">
+        <label class="field-label">보안 질문 답변</label>
+        <input type="text" id="findIdAnswer" class="form-input" placeholder="보안 답변 입력" maxlength="30">
+        <button id="btnFindId" class="btn-primary">아이디 확인</button>
+      </div>
+      <div id="resetPwBox" class="hidden">
+        <label class="field-label">아이디</label>
+        <input type="text" id="resetPwUsername" class="form-input" placeholder="내 아이디" maxlength="20">
+        <label class="field-label">보안 질문 답변</label>
+        <input type="text" id="resetPwAnswer" class="form-input" placeholder="보안 답변 입력" maxlength="30">
+        <label class="field-label">새 비밀번호 (4자 이상)</label>
+        <input type="password" id="resetPwNew" class="form-input" placeholder="새 비밀번호" maxlength="25">
+        <button id="btnResetPw" class="btn-primary">비밀번호 변경</button>
+      </div>
+    </div>
+
+    <div id="authMsg" class="auth-msg"></div>
+  </div>
+</div>
+
+<!-- ================= [접속자 목록 & 연주자 포커스 모달] ================= -->
+<div id="onlineModal" class="modal-overlay hidden">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 class="modal-title" id="onlineModalTitle">🟢 현재 한강 라운지 접속자</h3>
+      <button class="btn-close" data-close="onlineModal">닫기</button>
+    </div>
+    <div id="onlineUserList" class="user-list"></div>
+  </div>
+</div>
+
+<!-- ================= [내 프로필 · 악기 변경 · 아바타 꾸미기 모달] ================= -->
+<div id="profileModal" class="modal-overlay hidden">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 class="modal-title">🎨 내 포지션 & 아바타 꾸미기</h3>
+      <button class="btn-close" data-close="profileModal">닫기</button>
+    </div>
+
+    <label class="field-label">현재 포지션 (손에 든 악기/소품 즉시 변경)</label>
+    <select id="profInstrument" class="form-select">
+      <option value="acoustic">🎸 통기타 (어쿠스틱)</option>
+      <option value="electric">⚡ 일렉기타</option>
+      <option value="bass">🎸 베이스 기타</option>
+      <option value="classical">🎻 클래식 기타</option>
+      <option value="ukulele">🏝️ 우쿨렐레 / 소형 현악</option>
+      <option value="listener">🎧 청취자 (음료 & 응원봉)</option>
+    </select>
+
+    <label class="field-label">한 줄 소개 (접속자 목록에 표시)</label>
+    <input type="text" id="profBio" class="form-input" placeholder="예: 오늘 연습한 곡 들려드릴게요! / 편하게 감상 중" maxlength="60">
+
+    <label class="field-label">아바타 스타일 색상</label>
+    <div class="color-grid">
+      <div class="color-item"><span>상의</span><input type="color" id="profShirtColor" value="#f59e0b"></div>
+      <div class="color-item"><span>하의</span><input type="color" id="profPantsColor" value="#334155"></div>
+      <div class="color-item"><span>머리</span><input type="color" id="profHairColor" value="#1e1b18"></div>
+      <div class="color-item"><span>피부</span><input type="color" id="profSkinColor" value="#f4cba4"></div>
+    </div>
+
+    <button id="btnSaveProfile" class="btn-primary">변경사항 저장</button>
+  </div>
+</div>
+
+<!-- ================= [버스킹 무대 전광판 편집 모달] ================= -->
+<div id="stageBoardModal" class="modal-overlay hidden">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 class="modal-title">🎤 한강 버스킹 전광판 설정</h3>
+      <button class="btn-close" data-close="stageBoardModal">닫기</button>
+    </div>
+    <p style="margin:0 0 8px; font-size:12px; color:#94a3b8;">지금 연주하는 곡 제목, 다음 순서, 또는 신청곡 안내를 남겨보세요.</p>
+    <label class="field-label">메인 제목 (최대 40자)</label>
+    <input type="text" id="boardTitleInput" class="form-input" maxlength="40" placeholder="예: 🎸 지금 연주 중 — Splash (오시오 코타로)">
+    <label class="field-label">보조 안내 문구 (최대 70자)</label>
+    <input type="text" id="boardSubInput" class="form-input" maxlength="70" placeholder="예: 다음 차례 신청 받습니다! 돗자리에서 편하게 들어주세요">
+    <button id="btnSaveBoard" class="btn-primary">전광판 업데이트</button>
+  </div>
+</div>
+
+<!-- ================= [오디오 · 화면 · 계정 설정 모달 (ESC)] ================= -->
+<div id="settingsModal" class="modal-overlay hidden">
+  <div class="modal-card">
+    <div class="modal-header">
+      <h3 class="modal-title">⚙️ 오디오 & 환경 설정</h3>
+      <button class="btn-close" data-close="settingsModal">닫기</button>
+    </div>
+
+    <div class="setting-box">
+      <div style="font-size:13px; font-weight:800; color:#7dd3fc; margin-bottom:6px;">🎙️ 마이크 & 초고음질 연주 오디오</div>
+      <label class="field-label" style="margin-top:4px;">입력 마이크 장치 (오디오 인터페이스 / 내장 마이크)</label>
+      <div style="display:flex; gap:6px;">
+        <select id="micDeviceSelect" class="form-select" style="flex:1;">
+          <option value="">기본 마이크 장치</option>
+        </select>
+        <button id="btnRefreshMics" class="btn-close" style="padding:0 10px;">새로고침</button>
+      </div>
+
+      <label class="field-label">상대방 마스터 볼륨 (<span id="masterVolLabel">100%</span>)</label>
+      <div class="range-row">
+        <input type="range" id="masterVolumeSlider" min="0" max="150" value="100">
+      </div>
+
+      <div style="margin-top:10px; padding-top:8px; border-top:1px solid rgba(255,255,255,0.08);">
+        <label class="setting-check-row">
+          <input type="checkbox" id="chkMuteOthersInPerf">
+          <span>
+            <b>연주모드 ON 동안 상대방 소리 자동 음소거</b><br>
+            <span style="font-size:11px; color:#94a3b8;">이어폰 없이 스마트폰 스피커로 연주할 때 켜두면 하울링 없이 원음을 송출합니다. (유선 이어폰·오인페 사용 시 끄세요)</span>
+          </span>
+        </label>
+      </div>
+    </div>
+
+    <div class="setting-box">
+      <div style="font-size:13px; font-weight:800; color:#fef08a; margin-bottom:6px;">🎥 시점 & 한강 분위기</div>
+      <label class="field-label" style="margin-top:4px;">기본 카메라 시점</label>
+      <select id="settingCameraMode" class="form-select">
+        <option value="third">3인칭 자유 시점 (기본)</option>
+        <option value="first">1인칭 시점 (직관 몰입)</option>
+        <option value="quarter">쿼터뷰 시점 (한눈에 보기)</option>
+      </select>
+      <label class="field-label">한강 하늘 시간대</label>
+      <select id="settingSkyMood" class="form-select">
+        <option value="day">☀️ 맑은 낮 (화창한 한강)</option>
+        <option value="sunset">🌅 황금빛 노을</option>
+        <option value="night">🌙 감성 한강 야경</option>
+      </select>
+    </div>
+
+    <div style="display:flex; gap:8px; margin-top:8px;">
+      <button id="btnLogout" class="btn-secondary" style="flex:1;">로그아웃</button>
+      <button id="btnDeleteAccount" class="btn-danger" style="flex:1;">계정 영구 삭제</button>
+    </div>
+  </div>
+</div>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>
