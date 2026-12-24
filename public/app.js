@@ -202,29 +202,34 @@ class KongmuAudioEngine {
     this.micOn = false;
     this.perfMode = false;
     this.selectedDeviceId = '';
-    this.masterVolume = 1.0; // 0.0 ~ 1.5
+    this.masterVolume = 1.0;
     this.muteOthersInPerf = false;
 
     this.localStream = null;
     this.audioCtx = null;
+    this.micSourceNode = null;
     this.analyser = null;
     this.meterData = null;
 
-    // peerId -> { pc, audioEl, gainNode, sourceNode, stream, makingOffer }
     this.peers = new Map();
   }
 
   ensureAudioContext() {
     if (!this.audioCtx) {
       const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (Ctx) this.audioCtx = new Ctx({ sampleRate: 48000 });
+      if (Ctx) {
+        try {
+          this.audioCtx = new Ctx();
+        } catch (err) {
+          console.warn('AudioContext 생성 실패:', err);
+        }
+      }
     }
     if (this.audioCtx && this.audioCtx.state === 'suspended') {
       this.audioCtx.resume().catch(() => {});
     }
   }
 
-  // 연주모드일 때 Opus 코덱을 48kHz 스테레오 + 최대 510kbps 원음 파라미터로 튜닝
   mungeOpusSdp(sdp, isPerf) {
     if (!sdp) return sdp;
     const lines = sdp.split('\r\n');
@@ -306,13 +311,12 @@ class KongmuAudioEngine {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints, video: false });
     this.localStream = stream;
 
-    // 실시간 마이크 입력 미터 연결
     this.ensureAudioContext();
     if (this.audioCtx) {
-      const src = this.audioCtx.createMediaStreamSource(stream);
+      this.micSourceNode = this.audioCtx.createMediaStreamSource(stream);
       this.analyser = this.audioCtx.createAnalyser();
       this.analyser.fftSize = 256;
-      src.connect(this.analyser);
+      this.micSourceNode.connect(this.analyser);
       this.meterData = new Uint8Array(this.analyser.frequencyBinCount);
     }
 
@@ -321,6 +325,10 @@ class KongmuAudioEngine {
   }
 
   stopLocalStream() {
+    if (this.micSourceNode) {
+      try { this.micSourceNode.disconnect(); } catch (_) {}
+      this.micSourceNode = null;
+    }
     if (this.localStream) {
       this.localStream.getTracks().forEach((t) => t.stop());
       this.localStream = null;
@@ -418,9 +426,6 @@ class KongmuAudioEngine {
         entry.audioEl.muted = shouldMuteOthers;
         entry.audioEl.volume = Math.min(1, this.masterVolume);
       }
-      if (entry.gainNode) {
-        entry.gainNode.gain.value = shouldMuteOthers ? 0 : this.masterVolume;
-      }
     });
   }
 
@@ -437,19 +442,28 @@ class KongmuAudioEngine {
     }
   }
 
-  createPeerConnection(peerId) {
+  getAudioTransceiver(pc) {
+    return pc.getTransceivers().find(
+      (t) => (t.sender && t.sender.track && t.sender.track.kind === 'audio') ||
+             (t.receiver && t.receiver.track && t.receiver.track.kind === 'audio')
+    );
+  }
+
+  createPeerConnection(peerId, isInitiator = false) {
     if (this.peers.has(peerId)) return this.peers.get(peerId);
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
-    const entry = { pc, audioEl: null, gainNode: null, sourceNode: null, stream: null, makingOffer: false };
+    const entry = { pc, audioEl: null, stream: null, makingOffer: false, iceQueue: [] };
     this.peers.set(peerId, entry);
 
-    // 송수신 오디오 트랜시버 준비 (마이크를 끄고 입장해도 다른 사람 연주를 바로 들을 수 있음)
-    const track = this.localStream ? this.localStream.getAudioTracks()[0] : null;
-    if (track) {
-      pc.addTrack(track, this.localStream);
-    } else {
-      pc.addTransceiver('audio', { direction: 'sendrecv' });
+    // Offer를 먼저 보내는 쪽에서만 초기 오디오 트랜시버 생성 (수신 측은 Offer 수신 시 자동 매칭)
+    if (isInitiator) {
+      const track = this.localStream ? this.localStream.getAudioTracks()[0] : null;
+      if (track) {
+        pc.addTrack(track, this.localStream);
+      } else {
+        pc.addTransceiver('audio', { direction: 'sendrecv' });
+      }
     }
 
     pc.onicecandidate = (e) => {
@@ -474,13 +488,29 @@ class KongmuAudioEngine {
       this.updateRemoteMuteAndVolume();
     };
 
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        showToast('⚠️ 통신망(LTE/방화벽) 때문에 오디오 연결이 막혔습니다. 같은 와이파이로 테스트해 보세요.');
+      }
+    };
+
     pc.onconnectionstatechange = () => {
-      if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+      if (pc.connectionState === 'closed') {
         this.removePeer(peerId);
       }
     };
 
     return entry;
+  }
+
+  async flushIceQueue(entry) {
+    if (!entry || !entry.pc.remoteDescription) return;
+    while (entry.iceQueue.length > 0) {
+      const cand = entry.iceQueue.shift();
+      try {
+        await entry.pc.addIceCandidate(new RTCIceCandidate(cand));
+      } catch (_) {}
+    }
   }
 
   async applySenderBitrate(sender) {
@@ -495,12 +525,20 @@ class KongmuAudioEngine {
 
   async sendOfferToPeer(peerId) {
     if (!socket || peerId === myId) return;
-    const entry = this.createPeerConnection(peerId);
+    const entry = this.createPeerConnection(peerId, true);
     const pc = entry.pc;
     if (entry.makingOffer) return;
 
     try {
       entry.makingOffer = true;
+      const tr = this.getAudioTransceiver(pc);
+      if (tr) {
+        tr.direction = 'sendrecv';
+      } else {
+        const track = this.localStream ? this.localStream.getAudioTracks()[0] : null;
+        if (track) pc.addTrack(track, this.localStream);
+        else pc.addTransceiver('audio', { direction: 'sendrecv' });
+      }
       const offer = await pc.createOffer();
       offer.sdp = this.mungeOpusSdp(offer.sdp, this.perfMode);
       await pc.setLocalDescription(offer);
@@ -514,7 +552,7 @@ class KongmuAudioEngine {
 
   async handleOffer(fromId, sdp) {
     if (!socket || fromId === myId) return;
-    const entry = this.createPeerConnection(fromId);
+    const entry = this.createPeerConnection(fromId, false);
     const pc = entry.pc;
 
     try {
@@ -522,12 +560,23 @@ class KongmuAudioEngine {
         await pc.setLocalDescription({ type: 'rollback' }).catch(() => {});
       }
       await pc.setRemoteDescription(new RTCSessionDescription(sdp));
+      await this.flushIceQueue(entry);
+
+      const tr = this.getAudioTransceiver(pc);
+      const localTrack = this.localStream ? this.localStream.getAudioTracks()[0] : null;
+      if (tr) {
+        tr.direction = 'sendrecv';
+        if (localTrack) await tr.sender.replaceTrack(localTrack);
+      } else if (localTrack) {
+        pc.addTrack(localTrack, this.localStream);
+      }
+
       const answer = await pc.createAnswer();
       answer.sdp = this.mungeOpusSdp(answer.sdp, this.perfMode);
       await pc.setLocalDescription(answer);
       socket.emit('webrtc:answer', { targetId: fromId, sdp: pc.localDescription });
 
-      const audioSender = pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
+      const audioSender = tr ? tr.sender : pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
       await this.applySenderBitrate(audioSender);
     } catch (err) {
       console.warn('WebRTC offer 처리 오류:', err);
@@ -540,6 +589,7 @@ class KongmuAudioEngine {
     try {
       if (entry.pc.signalingState === 'have-local-offer') {
         await entry.pc.setRemoteDescription(new RTCSessionDescription(sdp));
+        await this.flushIceQueue(entry);
       }
       const audioSender = entry.pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
       await this.applySenderBitrate(audioSender);
@@ -549,8 +599,12 @@ class KongmuAudioEngine {
   }
 
   async handleIceCandidate(fromId, candidate) {
-    const entry = this.peers.get(fromId);
-    if (!entry || !candidate) return;
+    if (!candidate) return;
+    const entry = this.createPeerConnection(fromId, false);
+    if (!entry.pc.remoteDescription) {
+      entry.iceQueue.push(candidate);
+      return;
+    }
     try {
       await entry.pc.addIceCandidate(new RTCIceCandidate(candidate));
     } catch (_) {}
@@ -560,17 +614,18 @@ class KongmuAudioEngine {
     const newTrack = this.localStream ? this.localStream.getAudioTracks()[0] : null;
     for (const [peerId, entry] of this.peers.entries()) {
       const pc = entry.pc;
-      let audioSender = pc.getSenders().find((s) => (s.track && s.track.kind === 'audio') || !s.track);
-      if (audioSender) {
+      const tr = this.getAudioTransceiver(pc);
+      if (tr) {
+        tr.direction = 'sendrecv';
         try {
-          await audioSender.replaceTrack(newTrack);
-          if (newTrack) await this.applySenderBitrate(audioSender);
+          await tr.sender.replaceTrack(newTrack);
+          if (newTrack) await this.applySenderBitrate(tr.sender);
         } catch (err) {
           console.warn('replaceTrack 오류:', err);
         }
       } else if (newTrack) {
-        audioSender = pc.addTrack(newTrack, this.localStream);
-        await this.applySenderBitrate(audioSender);
+        const sender = pc.addTrack(newTrack, this.localStream);
+        await this.applySenderBitrate(sender);
       }
 
       if (renegotiate) {

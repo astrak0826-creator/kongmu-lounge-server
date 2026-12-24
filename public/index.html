@@ -410,6 +410,7 @@
     overflow: hidden;
   }
   .mic-meter-fill {
+    display: block;
     width: 0%;
     height: 100%;
     background: #fef08a;
@@ -810,7 +811,7 @@
   <canvas id="threeCanvas"></canvas>
 </div>
 <div id="labelLayer"></div>
-<div id="remoteAudioContainer" style="display:none;"></div>
+<div id="remoteAudioContainer" style="position:fixed; width:0; height:0; overflow:hidden; pointer-events:none;"></div>
 <div id="toastContainer"></div>
 
 <!-- 상단 HUD -->
