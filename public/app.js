@@ -230,8 +230,9 @@ class KongmuAudioEngine {
     }
   }
 
+  // 일반 대화모드는 브라우저 기본 협상 유지, 연주모드일 때만 스테레오/고비트레이트 튜닝
   mungeOpusSdp(sdp, isPerf) {
-    if (!sdp) return sdp;
+    if (!sdp || !isPerf) return sdp;
     const lines = sdp.split('\r\n');
     let opusPayload = null;
 
@@ -244,10 +245,7 @@ class KongmuAudioEngine {
     }
     if (!opusPayload) return sdp;
 
-    const params = isPerf
-      ? 'minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;usedtx=0'
-      : 'minptime=10;useinbandfec=1;stereo=0;maxaveragebitrate=64000;usedtx=1';
-
+    const params = 'minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1;maxaveragebitrate=510000;cbr=1;usedtx=0';
     let replaced = false;
     const out = lines.map((line) => {
       if (line.startsWith(`a=fmtp:${opusPayload} `)) {
@@ -293,15 +291,12 @@ class KongmuAudioEngine {
           autoGainControl: false,
           channelCount: { ideal: 2 },
           sampleRate: { ideal: 48000 },
-          sampleSize: { ideal: 16 },
           latency: { ideal: 0.01 }
         }
       : {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: { ideal: 1 },
-          sampleRate: { ideal: 48000 }
+          autoGainControl: true
         };
 
     if (this.selectedDeviceId) {
@@ -344,13 +339,14 @@ class KongmuAudioEngine {
       return;
     }
 
-    this.ensureAudioContext();
+    this.unlockPlayback();
 
     if (nextOn) {
       try {
         await this.acquireMicStream();
         this.micOn = true;
-        await this.syncLocalTrackToAllPeers(true);
+        // 마이크 권한 허용 후 내부 IP 후보를 다시 잡기 위해 ICE 재시작 포함 재협상
+        await this.syncLocalTrackToAllPeers(true, true);
         showToast(this.perfMode
           ? '🎸 마이크 ON (연주모드: 초고음질 원음 송출 중)'
           : '🎙️ 마이크 ON (대화모드: 잡음·에코 제거 적용)');
@@ -363,7 +359,7 @@ class KongmuAudioEngine {
     } else {
       this.micOn = false;
       this.stopLocalStream();
-      await this.syncLocalTrackToAllPeers(false);
+      await this.syncLocalTrackToAllPeers(false, false);
       showToast('🔇 마이크가 꺼졌습니다.');
     }
 
@@ -373,15 +369,15 @@ class KongmuAudioEngine {
 
   async setPerfMode(nextPerf) {
     this.perfMode = Boolean(nextPerf);
-    this.ensureAudioContext();
+    this.unlockPlayback();
 
     if (this.micOn) {
       try {
         await this.acquireMicStream();
-        await this.syncLocalTrackToAllPeers(true);
+        await this.syncLocalTrackToAllPeers(true, false);
         showToast(this.perfMode
           ? '🎸 연주모드 ON — 보정 OFF · 48kHz 스테레오 초고음질 원음!'
-          : '🗣️ 연주모드 OFF — 일반 대화모드(잡음·에코 방지)로 복귀');
+          : '🗣️ 연주모드 OFF — 일반 대화모드로 복귀');
       } catch (err) {
         console.error('연주모드 전환 오류:', err);
         showToast('오디오 모드 전환 중 오류가 발생했습니다.');
@@ -401,7 +397,7 @@ class KongmuAudioEngine {
     if (this.micOn) {
       try {
         await this.acquireMicStream();
-        await this.syncLocalTrackToAllPeers(false);
+        await this.syncLocalTrackToAllPeers(false, false);
         showToast('🎙️ 선택한 마이크 장치로 즉시 전환했습니다.');
       } catch (err) {
         showToast('선택한 마이크 장치를 열 수 없습니다.');
@@ -424,7 +420,23 @@ class KongmuAudioEngine {
     this.peers.forEach((entry) => {
       if (entry.audioEl) {
         entry.audioEl.muted = shouldMuteOthers;
-        entry.audioEl.volume = Math.min(1, this.masterVolume);
+        try { entry.audioEl.volume = Math.min(1, this.masterVolume); } catch (_) {}
+      }
+    });
+  }
+
+  unlockPlayback() {
+    this.ensureAudioContext();
+    const shouldMuteOthers = this.muteOthersInPerf && this.micOn && this.perfMode;
+    this.peers.forEach((entry) => {
+      if (entry.audioEl) {
+        entry.audioEl.muted = shouldMuteOthers;
+        try { entry.audioEl.volume = Math.min(1, this.masterVolume); } catch (_) {}
+        entry.audioEl.play().then(() => {
+          entry.playBlocked = false;
+        }).catch(() => {
+          entry.playBlocked = true;
+        });
       }
     });
   }
@@ -453,10 +465,17 @@ class KongmuAudioEngine {
     if (this.peers.has(peerId)) return this.peers.get(peerId);
 
     const pc = new RTCPeerConnection(RTC_CONFIG);
-    const entry = { pc, audioEl: null, stream: null, makingOffer: false, iceQueue: [] };
+    const entry = {
+      pc,
+      audioEl: null,
+      stream: null,
+      makingOffer: false,
+      iceQueue: [],
+      hasRemoteTrack: false,
+      playBlocked: false
+    };
     this.peers.set(peerId, entry);
 
-    // Offer를 먼저 보내는 쪽에서만 초기 오디오 트랜시버 생성 (수신 측은 Offer 수신 시 자동 매칭)
     if (isInitiator) {
       const track = this.localStream ? this.localStream.getAudioTracks()[0] : null;
       if (track) {
@@ -475,22 +494,30 @@ class KongmuAudioEngine {
     pc.ontrack = (e) => {
       const remoteStream = (e.streams && e.streams[0]) ? e.streams[0] : new MediaStream([e.track]);
       entry.stream = remoteStream;
+      entry.hasRemoteTrack = true;
 
       if (!entry.audioEl) {
         const audio = document.createElement('audio');
         audio.autoplay = true;
         audio.playsInline = true;
+        audio.setAttribute('playsinline', '');
+        audio.setAttribute('webkit-playsinline', '');
         remoteAudioContainer.appendChild(audio);
         entry.audioEl = audio;
       }
       entry.audioEl.srcObject = remoteStream;
-      entry.audioEl.play().catch(() => {});
       this.updateRemoteMuteAndVolume();
+      entry.audioEl.play().then(() => {
+        entry.playBlocked = false;
+      }).catch(() => {
+        entry.playBlocked = true;
+        showToast('🔇 브라우저가 소리를 막았습니다. 화면을 한 번 터치하거나 [⚙️ 설정 → 🔊 소리 강제 재생]을 눌러주세요.');
+      });
     };
 
     pc.oniceconnectionstatechange = () => {
       if (pc.iceConnectionState === 'failed') {
-        showToast('⚠️ 통신망(LTE/방화벽) 때문에 오디오 연결이 막혔습니다. 같은 와이파이로 테스트해 보세요.');
+        showToast('⚠️ 네트워크 차단으로 오디오 연결에 실패했습니다. [⚙️ 설정 → 오디오 진단]을 확인해 주세요.');
       }
     };
 
@@ -523,7 +550,7 @@ class KongmuAudioEngine {
     } catch (_) {}
   }
 
-  async sendOfferToPeer(peerId) {
+  async sendOfferToPeer(peerId, iceRestart = false) {
     if (!socket || peerId === myId) return;
     const entry = this.createPeerConnection(peerId, true);
     const pc = entry.pc;
@@ -539,7 +566,7 @@ class KongmuAudioEngine {
         if (track) pc.addTrack(track, this.localStream);
         else pc.addTransceiver('audio', { direction: 'sendrecv' });
       }
-      const offer = await pc.createOffer();
+      const offer = await pc.createOffer(iceRestart ? { iceRestart: true } : undefined);
       offer.sdp = this.mungeOpusSdp(offer.sdp, this.perfMode);
       await pc.setLocalDescription(offer);
       socket.emit('webrtc:offer', { targetId: peerId, sdp: pc.localDescription });
@@ -578,6 +605,7 @@ class KongmuAudioEngine {
 
       const audioSender = tr ? tr.sender : pc.getSenders().find((s) => s.track && s.track.kind === 'audio');
       await this.applySenderBitrate(audioSender);
+      if (entry.audioEl) entry.audioEl.play().catch(() => {});
     } catch (err) {
       console.warn('WebRTC offer 처리 오류:', err);
     }
@@ -610,7 +638,14 @@ class KongmuAudioEngine {
     } catch (_) {}
   }
 
-  async syncLocalTrackToAllPeers(renegotiate = false) {
+  async syncLocalTrackToAllPeers(renegotiate = false, iceRestart = false) {
+    // 라운지에 있는 모든 상대와 피어 연결이 누락되지 않도록 보정
+    for (const id of avatarMap.keys()) {
+      if (id !== myId && !this.peers.has(id)) {
+        this.createPeerConnection(id, true);
+      }
+    }
+
     const newTrack = this.localStream ? this.localStream.getAudioTracks()[0] : null;
     for (const [peerId, entry] of this.peers.entries()) {
       const pc = entry.pc;
@@ -629,9 +664,46 @@ class KongmuAudioEngine {
       }
 
       if (renegotiate) {
-        await this.sendOfferToPeer(peerId);
+        await this.sendOfferToPeer(peerId, iceRestart);
       }
     }
+  }
+
+  async reconnectAllPeers() {
+    this.clearAllPeers();
+    for (const id of avatarMap.keys()) {
+      if (id !== myId) {
+        await this.sendOfferToPeer(id, true);
+      }
+    }
+    this.unlockPlayback();
+    showToast('🔄 모든 접속자와 음성 연결을 다시 맺었습니다.');
+  }
+
+  async getDiagSummary() {
+    if (this.peers.size === 0) {
+      return '연결된 상대 없음 (다른 기기가 같은 방에 접속 중인지 확인)';
+    }
+    const lines = [];
+    for (const [peerId, entry] of this.peers.entries()) {
+      const name = avatarMap.get(peerId)?.data?.name || peerId.slice(0, 6);
+      let sentKb = 0;
+      let recvKb = 0;
+      try {
+        const stats = await entry.pc.getStats();
+        stats.forEach((r) => {
+          if (r.type === 'outbound-rtp' && r.kind === 'audio') sentKb = Math.round((r.bytesSent || 0) / 1024);
+          if (r.type === 'inbound-rtp' && r.kind === 'audio') recvKb = Math.round((r.bytesReceived || 0) / 1024);
+        });
+      } catch (_) {}
+      const playState = !entry.audioEl
+        ? '오디오없음'
+        : (entry.audioEl.paused ? '일시정지(차단)' : '재생중');
+      lines.push(
+        `${name} | ICE:${entry.pc.iceConnectionState} | 신호:${entry.pc.signalingState} | ${playState} | 송신:${sentKb}KB / 수신:${recvKb}KB`
+      );
+    }
+    return lines.join('\n');
   }
 
   removePeer(peerId) {
@@ -670,15 +742,43 @@ class KongmuAudioEngine {
 
 const audioEngine = new KongmuAudioEngine();
 
-// 브라우저 자동재생 정책 해제
-window.addEventListener('pointerdown', () => {
-  audioEngine.ensureAudioContext();
-  audioEngine.peers.forEach((entry) => {
-    if (entry.audioEl && entry.audioEl.paused) {
-      entry.audioEl.play().catch(() => {});
-    }
+// 모바일 브라우저 자동재생 잠금 해제 (click + touchend)
+['click', 'touchend'].forEach((ev) => {
+  window.addEventListener(ev, () => audioEngine.unlockPlayback(), { passive: true });
+});
+
+// 설정 모달 안에 실시간 오디오 진단기 + 강제 재생/재연결 버튼 자동 추가
+(function mountAudioDiagnostics() {
+  const anchor = $('btnLogout')?.parentElement || settingsModal;
+  if (!anchor || $('audioDiagBox')) return;
+
+  const box = document.createElement('div');
+  box.id = 'audioDiagBox';
+  box.style.cssText = 'margin-top:12px; padding:10px; border-radius:10px; background:rgba(15,23,42,0.85); border:1px solid rgba(148,163,184,0.3); font-size:12px; color:#e2e8f0;';
+  box.innerHTML = `
+    <div style="font-weight:700; color:#fde047; margin-bottom:6px;">🩺 실시간 오디오 연결 진단</div>
+    <pre id="audioDiagText" style="margin:0 0 8px 0; white-space:pre-wrap; word-break:break-all; font-family:monospace; font-size:11px; color:#cbd5e1;">확인 중...</pre>
+    <div style="display:flex; gap:6px; flex-wrap:wrap;">
+      <button id="btnForcePlayAudio" type="button" style="flex:1; padding:7px 10px; border:none; border-radius:8px; background:#0284c7; color:#fff; font-weight:700; cursor:pointer;">🔊 소리 강제 재생</button>
+      <button id="btnReconnectAudio" type="button" style="flex:1; padding:7px 10px; border:none; border-radius:8px; background:#d97706; color:#fff; font-weight:700; cursor:pointer;">🔄 오디오 재연결</button>
+    </div>
+  `;
+  anchor.parentElement ? anchor.parentElement.insertBefore(box, anchor) : anchor.appendChild(box);
+
+  $('btnForcePlayAudio').addEventListener('click', () => {
+    audioEngine.unlockPlayback();
+    showToast('🔊 상대방 오디오 재생을 강제로 다시 시도했습니다.');
   });
-}, { passive: true });
+  $('btnReconnectAudio').addEventListener('click', () => {
+    audioEngine.reconnectAllPeers();
+  });
+
+  setInterval(async () => {
+    if (!settingsModal || settingsModal.classList.contains('hidden')) return;
+    const el = $('audioDiagText');
+    if (el) el.textContent = await audioEngine.getDiagSummary();
+  }, 1000);
+})();
 
 // ================= [Three.js 3D 씬 & 한강 공원 월드 구축] =================
 const renderer = new THREE.WebGLRenderer({ canvas: canvasEl, antialias: true, powerPreference: 'high-performance' });
